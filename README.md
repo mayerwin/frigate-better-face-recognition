@@ -197,6 +197,35 @@ and the tool still runs on its own port. Set `NGINX_AUTOCONFIG=false` to disable
 The tool's own dashboard also has a **home button (top-left) back to Frigate**
 (`BFR_FRIGATE_UI_URL`, default `https://<host>:8971/`).
 
+### Frigate on the host network
+
+If Frigate runs with `network_mode: host`, there is no Docker network to share.
+Run this tool on the host network too, so both sides talk over `127.0.0.1`:
+
+```yaml
+services:
+  better-face-recognition:
+    build: https://github.com/mayerwin/frigate-better-face-recognition.git
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      FRIGATE_URL: "http://127.0.0.1:5000"
+      BFR_UPSTREAM: "127.0.0.1:8975"
+      FRIGATE_CONTAINER: "frigate"   # your Frigate container's name
+    volumes:
+      - ./bfr-data:/app/data
+      - /var/run/docker.sock:/var/run/docker.sock
+```
+
+- `FRIGATE_URL`: in host mode Frigate's internal API listens on the host's port
+  5000, so this tool reaches it on `127.0.0.1` (a container on a bridge network
+  could not).
+- `BFR_UPSTREAM`: Frigate's nginx shares the host network, so it can send the
+  button's route to `127.0.0.1:8975`. An IP address needs no Docker DNS lookup,
+  so nothing else changes.
+- No `ports:` section with host networking: the UI is on `http://<host>:8975`.
+  If 8975 is taken, set `PORT` and use the same port in `BFR_UPSTREAM`.
+
 ## Face quality
 
 Each crop gets a **quality score (0-100, shown as "Q N")** from
