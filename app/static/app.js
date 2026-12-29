@@ -22,12 +22,18 @@ async function api(path, opts = {}) {
   return res.status === 204 ? null : res.json();
 }
 
-function toast(msg, kind = "") {
+function toast(msg, kind = "", undo = null) {
   const t = $("#toast");
   t.textContent = msg;
+  if (undo) {
+    const b = el("button", "undo");
+    b.textContent = "Undo";
+    b.onclick = () => { t.className = "toast"; undo(); };
+    t.append(b);
+  }
   t.className = "toast show " + kind;
   clearTimeout(toast._t);
-  toast._t = setTimeout(() => (t.className = "toast " + kind), 2400);
+  toast._t = setTimeout(() => (t.className = "toast " + kind), undo ? 12000 : 2400);
 }
 
 function ago(ts) {
@@ -173,38 +179,101 @@ function comboBox(value, onSelect) {
 }
 
 // ---------------------------------------------------------------- review
-async function loadReview() {
-  const grid = $("#review-grid");
-  let items = [];
-  try { items = await api("/api/review"); } catch (e) { toast(e.message, "err"); return; }
-  $("#review-empty").classList.toggle("hidden", items.length > 0);
-  const ids = items.map((i) => i.id).join(",");
-  if (grid.dataset.ids === ids) return;  // unchanged: don't clobber a half-typed combo
-  grid.dataset.ids = ids;
-  grid.innerHTML = "";
-  items.forEach((it) => grid.appendChild(reviewCard(it)));
+// Two ways through the same crops: by person (one decision per person, over all
+// visits) and by visit (one card per Frigate event and face).
+let WAY = localStorage.getItem("bfr-way") === "visits" ? "visits" : "people";
+const plural = (n, one, many) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
+
+function setWay(way) {
+  WAY = way;
+  localStorage.setItem("bfr-way", way);
+  closeDetail();
+  loadReview(true);
+}
+function paintWays() {
+  $$("#ways button").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.way === WAY)));
+  $("#hint-people").classList.toggle("hidden", WAY !== "people");
+  $("#hint-visits").classList.toggle("hidden", WAY !== "visits");
+}
+
+async function loadReview(force) {
+  paintWays();
+  const grid = $("#review-grid"), way = WAY;
+  let data;
+  try { data = await api(`/api/review/${way}`); } catch (e) { toast(e.message, "err"); return; }
+  if (way !== WAY) return;  // switched meanwhile
+  const cards = way === "people" ? data.groups : data.cards;
+  const empty = $("#review-empty"), detail = !$("#review-detail").classList.contains("hidden");
+  empty.textContent = way === "people" && data.faces
+    ? "Nobody was seen three times or more. Look at the rest by visit." : "Nothing to review. The queue is clean. 🎉";
+  empty.classList.toggle("hidden", cards.length > 0 || detail);
+  const key = way + JSON.stringify(way === "people"
+    ? cards.map((g) => [g.suggested, g.faces.length, g.faces[0].id]) : cards.map((c) => [c.map((f) => f.id), c[0].suggested]));
+  // unchanged, or somebody is typing a name: don't clobber it
+  if (!force && (grid.dataset.key === key || grid.contains(document.activeElement) && document.activeElement.matches("input"))) return;
+  grid.dataset.key = key;
+  grid.classList.toggle("wide", way === "people");
+  grid.replaceChildren(...cards.map(way === "people" ? personCard : visitCard));
+}
+
+// Sends one decision for all crops of a card. Returns the server's answer, or
+// null when it failed (the card then stays).
+async function decide(ids, action, name) {
+  try { return await api("/api/crops/batch", { method: "POST", body: { ids, action, name } }); }
+  catch (e) { toast(e.message, "err"); return null; }
+}
+async function decideCard(card, ids, action, name) {
+  if (action === "assign" && !name) { toast("Pick or type a name", "err"); $(".combo-input", card).focus(); return false; }
+  card.classList.add("leaving");
+  const r = await decide(ids, action, name);
+  if (!r) { card.classList.remove("leaving"); return false; }
+  say(r, action, ids);
+  setTimeout(() => { card.remove(); $("#review-grid").dataset.key = ""; loadReview(); }, 170);
+  await loadState();
+  return true;
+}
+function say(r, action, ids) {
+  const many = r.count > 1 ? `, ${r.count.toLocaleString()} crops` : "";
+  const back = async () => {
+    const u = await decide(ids, "undo");
+    if (!u) return;
+    toast(u.frigate_desynced ? "Back to review (Frigate keeps its own change)" : "Back to review", "ok");
+    await loadState();
+    loadReview(true);
+  };
+  const failed = r.frigate_failed ? " · Frigate write failed" : "";
+  if (action === "assign") {
+    const learnt = STATE.writeback && !failed ? (r.count > 1 ? ` · taught Frigate ${r.frigate_trained}` : r.frigate_trained ? " · trained Frigate" : " · Frigate no longer has this crop or already knows it") : "";
+    toast(`Labelled ${r.name}${many}${learnt}${failed}`, failed ? "err" : "ok", back);
+  } else if (action === "reject") toast(`Marked not a face${many}${failed}`, failed ? "err" : "ok", back);
+  else toast(`Deleted${many}${failed}`, failed ? "err" : "ok");
 }
 
 const CONFIDENT_SCORE = 0.9;
+const guessOf = (it) => canonicalName(it.suggested || (it.frigate_label && it.frigate_label !== "unknown" ? it.frigate_label : ""));
+const tagOf = (it) => `face ${it.det_score ?? "?"}${it.blur != null ? ` · Q ${Math.round(it.blur)}` : ""}`;
 
-function reviewCard(it) {
+function thumb(it, tag, extra = "") {
+  const t = el("div", "thumb");
+  t.innerHTML = `${tag ? `<span class="tag">${escapeHtml(tag)}</span>` : ""}${zoomBtn(it.snapshot)}<img loading="lazy" src="${it.image}" alt="face crop" />${extra}`;
+  wireZoom(t, it.snapshot);
+  return t;
+}
+
+function visitCard(faces) {
+  const it = faces[0], ids = faces.map((f) => f.id);
   const card = el("div", "card");
-  card.dataset.id = it.id;
+  card.tabIndex = 0;
   const known = it.frigate_label && it.frigate_label !== "unknown";
   const pct = it.frigate_score != null ? ` ${Math.round(it.frigate_score * 100)}%` : "";
   const fr = known ? ` · Frigate: ${escapeHtml(canonicalName(it.frigate_label))}${pct}` : "";
   // Frigate's training guidance: faces it already recognises at 90%+ add little
   // and push towards over-fitting, so say so instead of inviting an Assign.
   const confident = known && it.frigate_score != null && it.frigate_score >= CONFIDENT_SCORE;
-  const guess = it.suggested || (it.frigate_label && it.frigate_label !== "unknown" ? it.frigate_label : "");
-  const prefill = canonicalName(guess);
-  const blur = it.blur != null ? ` · Q ${Math.round(it.blur)}` : "";
-  card.innerHTML = `
-    <div class="thumb">
-      <span class="tag">face ${it.det_score ?? "?"}${blur}</span>
-      ${zoomBtn(it.snapshot)}
-      <img loading="lazy" src="${it.image}" alt="face crop" />
-    </div>
+  const more = faces.length > 1 ? `<button class="more" title="${plural(faces.length - 1, "more crop", "more crops")} of this visit, handled together with this one">+${faces.length - 1}</button>` : "";
+  card.append(thumb(it, tagOf(it), more));
+  card.insertAdjacentHTML("beforeend", `
+    <div class="rest hidden"></div>
     <div class="meta">
       <div>${ago(it.event_ts)}${fr}</div>
       ${it.suggested ? `<div class="suggest">Looks like ${escapeHtml(canonicalName(it.suggested))} (${it.score})</div>` : ""}
@@ -216,54 +285,112 @@ function reviewCard(it) {
         <button class="btn warn" title="Not a face at all (a wheel, a shadow): look-alikes get auto-filtered">Not a face</button>
         <button class="btn danger icon trash-btn" title="Delete forever: for real faces too poor to train (blurry, cropped, side view)">&#x1f5d1;</button>
       </div>
-    </div>`;
+    </div>`);
+  if (more) $(".more", card).onclick = () => {
+    const rest = $(".rest", card);
+    if (!rest.childElementCount) rest.append(...faces.slice(1).map((f) => thumb(f)));
+    rest.classList.toggle("hidden");
+  };
   const actions = $(".actions", card);
-  const combo = comboBox(prefill, (name) => assign(card, name));
+  const combo = comboBox(guessOf(it), (name) => decideCard(card, ids, "assign", name));
   actions.insertBefore(combo, actions.firstChild);
   const input = $(".combo-input", combo);
-  $(".assign", card).onclick = () => assign(card, input.value.trim());
-  $(".warn", card).onclick = () => reject(card);
-  $(".trash-btn", card).onclick = () => del(card);
-  wireZoom(card, it.snapshot);
+  $(".assign", card).onclick = () => decideCard(card, ids, "assign", input.value.trim());
+  $(".warn", card).onclick = () => decideCard(card, ids, "reject");
+  $(".trash-btn", card).onclick = () => decideCard(card, ids, "delete");
+  card.onkeydown = (e) => {
+    if (e.target !== card) return;  // typing in the name field
+    if (e.key === "Enter") input.value.trim() ? decideCard(card, ids, "assign", input.value.trim()) : input.focus();
+    else if (e.key === "x") decideCard(card, ids, "reject");
+    else if (e.key === "Delete") decideCard(card, ids, "delete");
+  };
   return card;
 }
 
-async function assign(card, name) {
-  if (!name) { toast("Pick or type a name", "err"); $(".combo-input", card).focus(); return; }
-  const id = card.dataset.id;
-  leave(card);
-  try {
-    const r = await api(`/api/crops/${id}/assign`, { method: "POST", body: { name } });
-    toast(r.frigate_trained ? `Labelled ${r.name} (trained Frigate)` : `Labelled ${r.name} (Frigate write failed)`,
-          r.frigate_trained ? "ok" : "err");
-  } catch (e) { toast(e.message, "err"); }
-  await loadState();
+function personText(g) {
+  const day = (t) => new Date(t * 1000).toLocaleDateString(undefined, { day: "numeric", month: "short" });
+  const when = g.first ? (day(g.first) === day(g.last) ? day(g.first) : `${day(g.first)} to ${day(g.last)}`) : "";
+  return `<div class="${g.suggested ? "suggest" : ""}">${g.suggested ? `Looks like ${escapeHtml(canonicalName(g.suggested))} (${g.score})` : "Not recognised"}</div>
+    <div>${plural(g.faces.length, "crop", "crops")}, ${plural(g.visits, "visit", "visits")}${when ? ` · ${when}` : ""}</div>`;
+}
+const assignAll = (n) => n > 1 ? `Assign all ${n.toLocaleString()}` : "Assign";
+
+function personCard(g) {
+  const best = g.faces.reduce((a, b) => ((b.blur ?? 50) > (a.blur ?? 50) ? b : a));
+  const card = el("div", "card person-card"), pair = el("div", "pair"), few = el("div", "few");
+  few.append(...g.faces.filter((f) => f !== best).slice(0, 6).map((f) => thumb({ ...f, snapshot: null })));
+  pair.append(thumb(best, tagOf(best)), few);
+  card.append(pair);
+  card.insertAdjacentHTML("beforeend", `<div class="meta">${personText(g)}</div>
+    <div class="actions"><div class="row"><button class="btn assign" style="flex:1">${assignAll(g.faces.length)}</button><button class="btn neutral">Look through</button></div></div>`);
+  const ids = () => g.faces.map((f) => f.id), actions = $(".actions", card);
+  const combo = comboBox(canonicalName(g.suggested || ""), (name) => { $(".combo-input", combo).value = name; $(".assign", card).focus(); });
+  actions.insertBefore(combo, actions.firstChild);
+  $(".assign", card).onclick = () => decideCard(card, ids(), "assign", $(".combo-input", combo).value.trim());
+  $(".neutral", card).onclick = () => lookThrough(g);
+  return card;
 }
 
-async function reject(card) {
-  const id = card.dataset.id;
-  leave(card);
-  try { await api(`/api/crops/${id}/reject`, { method: "POST" }); toast("Marked not a face", "ok"); }
-  catch (e) { toast(e.message, "err"); }
-  await loadState();
+// All crops of one person, the least alike first, to take out who does not belong.
+function lookThrough(g, typed) {
+  const box = $("#review-detail"), picked = new Set();
+  $("#review-grid").classList.add("hidden"); $("#ways").classList.add("hidden"); $("#hint-people").classList.add("hidden");
+  $("#review-empty").classList.add("hidden");
+  box.classList.remove("hidden");
+  box.innerHTML = `<div class="detail-head"><button class="btn back">&#8249; Back</button><div class="meta">${personText(g)}</div>
+      <span class="who"></span><button class="btn assign">${assignAll(g.faces.length)}</button></div>
+    <p class="hint">The least alike come first. Select who does not belong here and take them out; they stay under <b>By visit</b>. Then assign the rest.</p>
+    <div class="picks"><b id="n-picked"></b><button class="btn neutral" data-do="out">Take out</button><button class="btn warn" data-do="reject">Not a face</button><button class="btn danger" data-do="delete">Delete</button></div>
+    <div class="grid small"></div>`;
+  const grid = $(".grid", box), combo = comboBox(typed ?? canonicalName(g.suggested || ""), (name) => { $(".combo-input", combo).value = name; $(".assign", box).focus(); });
+  $(".who", box).append(combo);
+  const name = () => $(".combo-input", combo).value.trim();
+  const paint = () => { $("#n-picked").textContent = picked.size ? `${picked.size} selected` : "None selected"; $$(".picks button", box).forEach((b) => (b.disabled = !picked.size)); };
+  let shown = 0;
+  const end = el("div", "end");
+  const more = () => {
+    end.before(...g.faces.slice(shown, shown + 80).map((f) => {
+      const c = el("div", "card pick");
+      c.tabIndex = 0; c.setAttribute("role", "checkbox"); c.setAttribute("aria-checked", "false");
+      c.append(thumb(f, `${Math.round(f.near * 100)}% alike`));
+      const toggle = () => { picked.has(f.id) ? picked.delete(f.id) : picked.add(f.id); c.setAttribute("aria-checked", String(picked.has(f.id))); paint(); };
+      c.onclick = (e) => { if (!e.target.closest(".zoom")) toggle(); };
+      c.onkeydown = (e) => { if (e.key === " " || e.key === "Enter") { e.preventDefault(); toggle(); } };
+      return c;
+    }));
+    shown += 80;
+    if (shown >= g.faces.length) { seen.disconnect(); end.remove(); }
+  };
+  const seen = new IntersectionObserver((x) => { if (x.some((e) => e.isIntersecting)) more(); }, { rootMargin: "800px" });
+  grid.append(end); more(); if (shown < g.faces.length) seen.observe(end);
+  paint();
+  $(".back", box).onclick = () => { closeDetail(); loadReview(true); };
+  $$(".picks button", box).forEach((b) => (b.onclick = async () => {
+    const ids = [...picked], keep = name();
+    if (b.dataset.do !== "out") {
+      const r = await decide(ids, b.dataset.do);
+      if (!r) return;
+      say(r, b.dataset.do, ids);
+      loadState();
+    }
+    g.faces = g.faces.filter((f) => !picked.has(f.id));
+    if (g.faces.length) lookThrough(g, keep); else { closeDetail(); loadReview(true); }
+  }));
+  $(".assign", box).onclick = async (e) => {
+    if (!name()) { toast("Pick or type a name", "err"); $(".combo-input", combo).focus(); return; }
+    e.target.disabled = true;
+    const ids = g.faces.map((f) => f.id), r = await decide(ids, "assign", name());
+    if (!r) { e.target.disabled = false; return; }
+    say(r, "assign", ids);
+    closeDetail();
+    await loadState();
+    loadReview(true);
+  };
 }
-
-async function del(card) {
-  const id = card.dataset.id;
-  leave(card);
-  try { await api(`/api/crops/${id}/delete`, { method: "POST" }); toast("Deleted", "ok"); }
-  catch (e) { toast(e.message, "err"); }
-  await loadState();
-}
-
-function leave(card) {
-  card.classList.add("leaving");
-  setTimeout(() => {
-    card.remove();
-    const grid = $("#review-grid");
-    grid.dataset.ids = "";
-    if (!grid.children.length) $("#review-empty").classList.remove("hidden");
-  }, 170);
+function closeDetail() {
+  $("#review-detail").classList.add("hidden"); $("#review-detail").replaceChildren();
+  $("#review-grid").classList.remove("hidden"); $("#ways").classList.remove("hidden");
+  paintWays();
 }
 
 // ---------------------------------------------------------------- filtered
@@ -438,7 +565,7 @@ function showTab(name) {
   activeTab = name;
   $$("#tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
   $$(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === "tab-" + name));
-  if (name === "review") loadReview();
+  if (name === "review") { closeDetail(); loadReview(); }
   if (name === "people") loadPeople();
   if (name === "filtered") loadFiltered();
 }
@@ -493,11 +620,13 @@ function boot() {
   $$("#tabs button").forEach((b) => (b.onclick = () => showTab(b.dataset.tab)));
   const lo = $("#logout");
   if (lo) lo.onclick = async () => { try { await api("/logout", { method: "POST" }); } catch (_) {} location.href = "/login"; };
+  $$("#ways button").forEach((b) => (b.onclick = () => setWay(b.dataset.way)));
   wireSettings();
   loadState().then(() => showTab("review"));
   setInterval(async () => {
     await loadState();
-    if (activeTab === "review") loadReview();
+    if (activeTab === "review" && $("#review-detail").classList.contains("hidden")) loadReview();
+    else if (activeTab === "review") api("/api/review?limit=1").catch(() => {});  // still reviewing: keep new crops coming in
   }, 8000);
 }
 document.addEventListener("DOMContentLoaded", boot);

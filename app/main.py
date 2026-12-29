@@ -22,9 +22,10 @@ import re
 import time
 from contextlib import asynccontextmanager
 from functools import lru_cache
-from typing import Optional
+from typing import Literal, Optional
 from urllib.parse import quote
 
+import numpy as np
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -32,8 +33,10 @@ from pydantic import BaseModel
 
 from . import auth as authmod
 from . import nginx_inject
-from .classifier import classify
+from . import grouping
+from .classifier import resort
 from .config import TUNABLE_KEYS, Config
+from .db import blob_to_emb
 from .frigate import label_key, parse_filename
 from .ingest import Ingestor
 from .inject_assets import INJECT_JS
@@ -88,6 +91,12 @@ class CropFileBody(BaseModel):
     filename: str
 
 
+class BatchBody(BaseModel):
+    ids: list[int]
+    action: Literal["assign", "reject", "delete", "undo"]
+    name: Optional[str] = None
+
+
 def _coerce_setting(key: str, value):
     if key in ("auto_reject", "auto_label"):
         if isinstance(value, bool):
@@ -138,13 +147,27 @@ def create_app(cfg: Config, store, embedder, frigate, *, run_ingest: bool = True
                 pass
             store.checkpoint()
 
-    app = FastAPI(title="frigate-better-face-recognition", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="frigate-better-face-recognition", version="1.5.0", lifespan=lifespan)
     app.state.cfg = cfg
     app.state.store = store
     app.state.embedder = embedder
     app.state.frigate = frigate
     app.state.frigate_version = ""  # cached after first success; version is stable within a run
     app.state.last_review_view = 0.0  # time.monotonic() of the last Review-tab poll (gates ingest)
+
+    app.state.unsorted = True  # people, "not a face" examples or settings changed since the last sort
+    sorting = asyncio.Lock()
+    writing = asyncio.Lock()   # one label at a time: _train() compares Frigate's folder before and after
+
+    async def _sorted():
+        async with sorting:
+            if app.state.unsorted:
+                app.state.unsorted = False
+                try:
+                    await asyncio.to_thread(lambda: resort(store, store.get_settings()))
+                except Exception:
+                    app.state.unsorted = True
+                    raise
 
     async def _frigate_version():
         if not app.state.frigate_version:
@@ -237,6 +260,7 @@ def create_app(cfg: Config, store, embedder, frigate, *, run_ingest: bool = True
     # ---------------------------------------------------------------- state
     @app.get("/api/state")
     async def state():
+        await _sorted()
         ver = await _frigate_version()
         try:
             fp = await frigate.list_person_names()
@@ -259,15 +283,65 @@ def create_app(cfg: Config, store, embedder, frigate, *, run_ingest: bool = True
             "auth": cfg.auth,
         }
 
+    def _event(row):
+        return parse_filename(row["frigate_id"]).event_id
+
+    @app.get("/api/review/visits")
+    async def review_visits(limit: int = 300):
+        """One card per Frigate event and face, the best crop first."""
+        app.state.last_review_view = time.monotonic()
+        await _sorted()
+
+        def work():
+            names, rows = _persons_by_id(), store.review_with_embeddings()
+            cards = grouping.visits([_event(r) for r in rows], [r["embedding"] for r in rows],
+                                    [r["blur_score"] for r in rows])
+            return {"total": len(cards), "cards": [[_view(rows[i], names) for i in c] for c in cards[:limit]]}
+        return await asyncio.to_thread(work)
+
+    @app.get("/api/review/people")
+    async def review_people():
+        """One card per person over all events, whoever comes most often first."""
+        app.state.last_review_view = time.monotonic()
+        await _sorted()
+
+        def work():
+            names = _persons_by_id()
+            rows = [r for r in store.review_with_embeddings() if r["embedding"] is not None]
+            if not rows:
+                return {"faces": 0, "groups": []}
+            emb = np.vstack([r["embedding"] for r in rows])
+            pos, match = store.positive_gallery(), float(store.get_settings().get("match_threshold", 0.45))
+            groups = []
+            for g in grouping.people(emb, [r["blur_score"] for r in rows]):
+                if len(g["rows"]) < grouping.MIN_GROUP:
+                    continue
+                like = {pid: float((gal @ g["centre"]).max()) for pid, gal in pos.items()}
+                pid = max(like, key=like.get) if like else None
+                sure = pid is not None and like[pid] >= match
+                mine = [rows[i] for i in g["rows"]]
+                times = [r["event_ts"] for r in mine if r["event_ts"]]
+                groups.append({
+                    "suggested": names.get(pid) if sure else None,
+                    "score": round(like[pid], 3) if pid is not None else None,
+                    "visits": len({_event(r) or r["id"] for r in mine}),
+                    "first": min(times, default=None), "last": max(times, default=None),
+                    "faces": [{**_view(r, names), "near": round(n, 2)} for r, n in zip(mine, g["near"])],
+                })
+            return {"faces": len(rows), "groups": groups}
+        return await asyncio.to_thread(work)
+
     @app.get("/api/review")
     async def review(limit: int = 300, offset: int = 0):
         app.state.last_review_view = time.monotonic()  # keep ingesting while you review
+        await _sorted()
         names = _persons_by_id()
         rows = store.list_by_status("review", limit=limit, offset=offset, order="created_at DESC")
         return [_view(r, names) for r in rows]
 
     @app.get("/api/filtered")
     async def filtered(limit: int = 300, offset: int = 0):
+        await _sorted()
         names = _persons_by_id()
         rows = store.list_by_statuses(["auto_rejected", "rejected"], limit=limit, offset=offset)
         return [_view(r, names) for r in rows]
@@ -366,6 +440,7 @@ def create_app(cfg: Config, store, embedder, frigate, *, run_ingest: bool = True
             frigate_ok, frigate_err = False, str(e)
             log.warning("frigate delete_person failed for %s: %s", name, e)
         store.delete_person_by_name(name)
+        app.state.unsorted = True
         return {"ok": True, "frigate_deleted": frigate_ok, "frigate_error": frigate_err}
 
     @app.get("/api/person/{name}/crops")
@@ -412,6 +487,120 @@ def create_app(cfg: Config, store, embedder, frigate, *, run_ingest: bool = True
         return {"ok": True, "frigate_deleted": frigate_ok, "frigate_error": frigate_err}
 
     # -------------------------------------------------------------- actions
+    async def _known_name(name: str) -> str:
+        """Reuse an existing Frigate person to avoid duplicate folders. Match by
+        exact casing first ("Erwin" onto an existing "erwin"), then fall back to a
+        '-'/'_'-folded key: Frigate mangles '-' to '_' in train-crop labels, so a
+        crop for "Jan-Peter" prefills as "Jan_Peter" and must map back onto the
+        real person instead of creating a new "Jan_Peter"."""
+        try:
+            existing = await frigate.list_person_names()
+        except Exception:
+            return name
+        return (next((e for e in existing if e.lower() == name.lower()), None)
+                or next((e for e in existing if label_key(e) == label_key(name)), None) or name)
+
+    async def _train(row, name: str):
+        """Teach Frigate one crop: (worked, why not). Frigate moves the crop to
+        <name>/<new filename>; the new name is remembered so Undo can take it out."""
+        async def files():
+            try:
+                return set((await frigate.list_faces()).get(name, []))
+            except Exception:
+                return None
+        before = await files()
+        try:
+            await frigate.assign(row["frigate_id"], name)
+        except Exception as e:  # still recorded locally; the UI shows the warning
+            log.warning("frigate assign failed for %s: %s", row["frigate_id"], e)
+            return False, str(e)
+        after = await files()
+        new = after - before if before is not None and after is not None else ()
+        if len(new) == 1:
+            store.set_trained(row["id"], f"{name}/{next(iter(new))}")
+        return True, ""
+
+    async def _untrain(row) -> bool:
+        """Take a crop out of Frigate again. False = Frigate still has it."""
+        if not row.get("trained_as"):
+            return False
+        folder, _, filename = row["trained_as"].partition("/")
+        try:
+            await frigate.delete_crop(filename, folder=folder)
+        except Exception as e:
+            log.warning("undo in Frigate failed for %s: %s", row["trained_as"], e)
+            return False
+        store.set_trained(row["id"], None)
+        return True
+
+    async def _back_to_review(row) -> bool:
+        """True when Frigate still differs from what is shown here: it learned the
+        crop and could not forget it, or the crop was deleted there."""
+        desynced = False
+        if cfg.frigate_writeback and row["status"] in ("labeled", "auto_labeled"):
+            desynced = not await _untrain(row) and row["reason"] != "batch"
+        elif cfg.frigate_writeback and row["status"] == "rejected":
+            desynced = True
+        store.set_decision(row["id"], "review", person_id=None, reason="undo")
+        return desynced
+
+    @app.post("/api/crops/batch")
+    async def batch(body: BatchBody):
+        """One decision for many crops: everything on a card.
+
+        Assigning teaches Frigate only a few of them. Its recogniser wants few,
+        clear, varied faces, and it keeps only the newest crops anyway; this tool
+        remembers all of them, so the next one is recognised here."""
+        rows = [r for r in (store.get_crop(i) for i in dict.fromkeys(body.ids)) if r and r["status"] != "deleted"]
+        if not rows:
+            raise HTTPException(404, "no such crops")
+        out = {"ok": True, "count": len(rows), "frigate_failed": 0}
+        async with writing:
+            if body.action == "assign":
+                name = (body.name or "").strip()
+                if not name:
+                    raise HTTPException(400, "name required")
+                name = await _known_name(name)
+                pid = store.get_or_create_person(name)
+                chosen = []
+                if cfg.frigate_writeback:
+                    try:
+                        there = set((await frigate.list_faces()).get("train", []))
+                    except Exception:
+                        there, out["frigate_failed"] = set(), 1
+                    now = [r for r in rows if r["frigate_id"] in there]
+                    metas = [parse_filename(r["frigate_id"]) for r in now]
+                    chosen = [now[i] for i in grouping.training_choice(
+                        [blob_to_emb(r["embedding"]) for r in now], [r["blur_score"] for r in now],
+                        [m.score if label_key(m.label) == label_key(name) else 0.0 for m in metas], cfg.train_per_batch)]
+                for r in rows:  # first here: a slow Frigate must not leave the card half done
+                    store.set_decision(r["id"], "labeled", person_id=pid, reason="batch")
+                trained = 0
+                for r in chosen:
+                    ok, _ = await _train(r, name)
+                    trained += ok
+                    out["frigate_failed"] += not ok
+                    if ok:
+                        store.set_decision(r["id"], "labeled", person_id=pid, reason="manual")
+                out.update(name=name, person_id=pid, frigate_trained=trained)
+            elif body.action == "undo":
+                out["frigate_desynced"] = sum([await _back_to_review(r) for r in rows])
+            else:
+                if cfg.frigate_writeback:
+                    try:  # what Frigate no longer keeps needs no deleting
+                        there = set((await frigate.list_faces()).get("train", []))
+                        await frigate.delete_crops([r["frigate_id"] for r in rows if r["frigate_id"] in there])
+                    except Exception as e:
+                        out["frigate_failed"] = 1
+                        log.warning("frigate delete of %d crops failed: %s", len(rows), e)
+                for r in rows:
+                    if body.action == "reject":
+                        store.set_decision(r["id"], "rejected", reason="not_a_face")
+                    else:
+                        store.purge_crop(r["id"])
+        app.state.unsorted = True
+        return out
+
     @app.post("/api/crops/{cid}/assign")
     async def assign(cid: int, body: AssignBody):
         row = store.get_crop(cid)
@@ -427,30 +616,15 @@ def create_app(cfg: Config, store, embedder, frigate, *, run_ingest: bool = True
         else:
             raise HTTPException(400, "person_id or name required")
 
-        # Reuse an existing Frigate person to avoid duplicate folders. Match by
-        # exact casing first ("Erwin" onto an existing "erwin"), then fall back
-        # to a '-'/'_'-folded key: Frigate mangles '-' to '_' in train-crop
-        # labels, so a crop for "Jan-Peter" prefills as "Jan_Peter" and must map
-        # back onto the real person instead of creating a new "Jan_Peter".
-        try:
-            existing = await frigate.list_person_names()
-            match = next((e for e in existing if e.lower() == name.lower()), None)
-            if match is None:
-                match = next((e for e in existing if label_key(e) == label_key(name)), None)
-            if match is not None:
-                name = match
-        except Exception:
-            pass
+        name = await _known_name(name)
         pid = store.get_or_create_person(name)
 
         frigate_ok, frigate_err = True, ""
         if cfg.frigate_writeback:
-            try:
-                await frigate.assign(row["frigate_id"], name)
-            except Exception as e:  # still record locally; surface the warning
-                frigate_ok, frigate_err = False, str(e)
-                log.warning("frigate assign failed for %s: %s", row["frigate_id"], e)
+            async with writing:
+                frigate_ok, frigate_err = await _train(row, name)
         store.set_decision(cid, "labeled", person_id=pid, reason="manual")
+        app.state.unsorted = True
         return {"ok": True, "person_id": pid, "name": name,
                 "frigate_trained": frigate_ok, "frigate_error": frigate_err}
 
@@ -467,6 +641,7 @@ def create_app(cfg: Config, store, embedder, frigate, *, run_ingest: bool = True
                 frigate_ok, frigate_err = False, str(e)
                 log.warning("frigate delete failed for %s: %s", row["frigate_id"], e)
         store.set_decision(cid, "rejected", reason="not_a_face")
+        app.state.unsorted = True
         return {"ok": True, "frigate_deleted": frigate_ok, "frigate_error": frigate_err}
 
     @app.post("/api/crops/{cid}/delete")
@@ -490,11 +665,11 @@ def create_app(cfg: Config, store, embedder, frigate, *, run_ingest: bool = True
         row = store.get_crop(cid)
         if not row:
             raise HTTPException(404, "no such crop")
-        # Revert our record to the review queue. A prior assign/reject that already
-        # wrote to Frigate is not reversed there (the crop was moved/deleted), so we
-        # flag the desync; classification state (gallery membership) is restored.
-        desynced = cfg.frigate_writeback and row["status"] in ("labeled", "rejected")
-        store.set_decision(cid, "review", person_id=None, reason="undo")
+        # Back to the review queue. What we taught Frigate is taken out of it again;
+        # a crop deleted there cannot come back, which is flagged.
+        async with writing:
+            desynced = await _back_to_review(row)
+        app.state.unsorted = True
         return {"ok": True, "frigate_desynced": desynced}
 
     # ------------------------------------------------------------- settings
@@ -507,6 +682,7 @@ def create_app(cfg: Config, store, embedder, frigate, *, run_ingest: bool = True
         if body.key not in TUNABLE_KEYS:
             raise HTTPException(400, f"unknown setting {body.key}")
         store.set_setting(body.key, _coerce_setting(body.key, body.value))
+        app.state.unsorted = True
         return store.get_settings()
 
     # ------------------------------------------------------------ utilities

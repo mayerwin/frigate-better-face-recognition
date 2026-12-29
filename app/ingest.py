@@ -177,7 +177,7 @@ class Ingestor:
             has_face,
             pos,
             neg,
-            match_threshold=float(settings.get("match_threshold", 0.5)),
+            match_threshold=float(settings.get("match_threshold", 0.45)),
             reject_threshold=float(settings.get("reject_threshold", 0.5)),
             auto_reject=bool(settings.get("auto_reject", True)),
             auto_label=bool(settings.get("auto_label", False)),

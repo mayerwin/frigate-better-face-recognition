@@ -154,6 +154,14 @@ class FrigateClient:
         r.raise_for_status()
         return r.json()
 
+    async def delete_crops(self, filenames: list) -> None:
+        """Delete many train crops, in parts."""
+        for a in range(0, len(filenames), 100):
+            r = await self._client.post(
+                f"{self.base}/api/faces/train/delete", json={"ids": filenames[a:a + 100]}
+            )
+            r.raise_for_status()
+
     async def list_person_names(self) -> list:
         """Known people enrolled in Frigate (the face folders, minus 'train')."""
         faces = await self.list_faces()

@@ -84,6 +84,10 @@ class Config:
     det_threshold: float = field(default_factory=lambda: _env_float("DET_THRESHOLD", 0.5))
     frigate_writeback: bool = field(default_factory=lambda: _env_bool("FRIGATE_WRITEBACK", True))
 
+    # Naming a whole group at once teaches Frigate at most this many of its crops
+    # (clear and varied ones, see grouping.training_choice); this tool remembers all.
+    train_per_batch: int = field(default_factory=lambda: _env_int("TRAIN_PER_BATCH", 20))
+
     # --- on-demand model lifecycle ---
     # The face models load only while the Review tab is open (or auto_label is on)
     # and are released after model_idle_ttl seconds with no face scored, so the
@@ -94,7 +98,7 @@ class Config:
     model_idle_ttl: float = field(default_factory=lambda: _env_float("MODEL_IDLE_TTL", 180.0))
 
     # --- tunable defaults (seed the settings table on first run) ---
-    match_threshold: float = field(default_factory=lambda: _env_float("MATCH_THRESHOLD", 0.5))
+    match_threshold: float = field(default_factory=lambda: _env_float("MATCH_THRESHOLD", 0.45))
     reject_threshold: float = field(default_factory=lambda: _env_float("REJECT_THRESHOLD", 0.5))
     auto_reject: bool = field(default_factory=lambda: _env_bool("AUTO_REJECT", True))
     auto_label: bool = field(default_factory=lambda: _env_bool("AUTO_LABEL", False))

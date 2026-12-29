@@ -20,7 +20,7 @@ services:
       # BFR_PUBLIC_URL: ""             # override the button's target URL wholesale
       # BFR_FRIGATE_UI_URL: ""         # "back to Frigate" home button target (default https://<host>:8971/)
       # Tunables below are seeded once into the DB, then managed from the UI:
-      # MATCH_THRESHOLD: "0.5"
+      # MATCH_THRESHOLD: "0.45"
       # REJECT_THRESHOLD: "0.5"
       # AUTO_REJECT: "true"      # re-apply your own "not a face" decisions
       # AUTO_LABEL: "false"      # advanced: name strong matches without confirmation

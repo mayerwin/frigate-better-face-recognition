@@ -3,9 +3,10 @@
 A lightweight companion for [Frigate](https://frigate.video) that fixes the two
 things Frigate's built-in face recognition can't do on its own: it **filters out
 the junk** (blurry partials, and the non-faces Frigate's detector hallucinates,
-like car wheels) and gives you a **fast UI to label only the genuine faces** as
-an existing or new person, or to mark something **"not a face" so look-alikes are
-auto-filtered from then on.** Your labels are also trained back into Frigate's
+like car wheels) and gives you a **fast UI to label only the genuine faces**: the
+same face over all visits is one card, so **naming a person takes one click, not
+one per crop**. Mark something **"not a face" and look-alikes are auto-filtered
+from then on.** Your labels are also trained back into Frigate's
 own recogniser, so Frigate keeps getting better too.
 
 It runs entirely locally, on CPU, alongside Frigate. No cloud, no GPU, no fork
@@ -47,14 +48,46 @@ Frigate (detects faces, high recall)  ──saves crops──▶  /api/faces (tr
 
 ## Screenshots
 
-> Names and faces below are placeholders; the real data is anonymized.
+> The faces are drawn and the names invented (`python -m scripts.demo` shows this page).
 
 |  |  |
 | --- | --- |
-| **Review** — confirm a suggested person, reassign, mark "not a face", or open the whole-scene snapshot (🔍) to identify someone the face crop alone can't | **People** — your Frigate face library, with real crop counts |
-| ![Review tab](docs/screenshots/review.png) | ![People tab](docs/screenshots/people.png) |
-| **Filtered** — non-faces and low-quality crops, one click back to review | **Settings** — thresholds and the quality auto-discard gate |
+| **Review by person**: one card per person over all visits. The small pictures are the crops least like the rest | **Look through**: every crop of one person, the most doubtful first, to take out who doesn't belong |
+| ![Review by person](docs/screenshots/review.png) | ![Look through one person](docs/screenshots/look-through.png) |
+| **Review by visit**: one card per Frigate event and face. 🔍 opens the whole-scene snapshot | **People**: your Frigate face library, with real crop counts |
+| ![Review by visit](docs/screenshots/review-by-visit.png) | ![People tab](docs/screenshots/people.png) |
+| **Filtered**: non-faces and low-quality crops, one click back to review | **Settings**: thresholds and the quality auto-discard gate |
 | ![Filtered tab](docs/screenshots/filtered.png) | ![Settings tab](docs/screenshots/settings.png) |
+
+## Reviewing: by person or by visit
+
+**By person** (the default) groups the crops by the face itself, over all events
+and cameras, and shows whoever comes most often first. Say once who it is and
+every crop of that card gets the name. The small pictures on a card are the ones
+*least* like the rest: if those are the same person, all are. If not, **Look
+through** shows every crop with the doubtful ones first; select who does not
+belong and take them out. People seen fewer than three times are left to the
+other view.
+
+**By visit** shows one card per Frigate event and face. Further crops of the same
+visit sit behind it (`+2`) and get the same decision. <kbd>Enter</kbd> assigns,
+<kbd>x</kbd> marks "not a face" and <kbd>Delete</kbd> deletes the focused card.
+
+**What Frigate learns from a whole card.** Frigate wants a few clear, *varied*
+faces per person and warns against many similar ones, and it only keeps its newest
+crops anyway. So naming a card with 200 crops teaches Frigate at most
+`TRAIN_PER_BATCH` (20) of them: usable ones, no near-duplicates, none that Frigate
+already recognised as this person at 90% or more. This tool remembers all of
+them, which is what makes its own suggestions better.
+
+**Undo** (in the message after each action) puts the crops back in review and takes
+what Frigate just learned out of it again. The two exceptions: "Not a face"
+deletes the crop in Frigate, so undoing it only restores it here, and "Delete" is
+final.
+
+**A decision counts for the whole queue at once.** Name somebody, mark something
+"not a face" or move a slider, and all waiting crops are sorted again, including
+the ones filtered earlier. What you decided yourself is never changed.
 
 ## Human in the loop
 
@@ -136,7 +169,7 @@ run and managed from the Settings tab afterwards (a restart won't reset them).
 | `PORT` | `8975` | Web UI port |
 | `MODEL_NAME` | `buffalo_l` | InsightFace model pack (SCRFD + ArcFace) |
 | `POLL_INTERVAL` | `10` | Seconds between train-folder polls |
-| `MATCH_THRESHOLD` | `0.5` | Cosine similarity to suggest a known person |
+| `MATCH_THRESHOLD` | `0.45` | Cosine similarity to suggest a known person (0.5 before 1.5.0; an existing install keeps its setting) |
 | `REJECT_THRESHOLD` | `0.5` | Similarity to a reject to auto-filter |
 | `AUTO_REJECT` | `true` | Re-apply your "not a face" decisions |
 | `AUTO_LABEL` | `false` | Name strong matches without confirmation (advanced) |
@@ -146,6 +179,7 @@ run and managed from the Settings tab afterwards (a restart won't reset them).
 | `BLUR_THRESHOLD` | `0` | Auto-discard faces below this eDifFIQA quality score (0-100); 0 = off, tune in the UI |
 | `RETENTION_AUTO_REJECTED_DAYS` | `90` | Auto-delete auto-rejected (and already-deleted) crops from this tool's DB after N days; 0 = keep forever |
 | `RETENTION_REVIEW_DAYS` | `365` | Auto-delete un-reviewed crops after N days; 0 = keep forever |
+| `TRAIN_PER_BATCH` | `20` | At most this many crops of one card are taught to Frigate; this tool remembers all |
 | `FIQA_VARIANT` | `l` | eDifFIQA quality model size: `t`/`s`/`m`/`l` (`l` = best/largest, `t` = 7 MB tiny) |
 | `MODEL_IDLE_TTL` | `180` | Seconds of no face scoring before the models unload to free RAM |
 | `UI_ACTIVE_WINDOW` | `30` | Seconds after the last Review poll that new crops keep being ingested |
@@ -293,11 +327,14 @@ the only network calls are to your own Frigate.
 
 ```bash
 pip install -r requirements-dev.txt
-pytest            # logic + API tests (no ML models needed)
+pytest                        # logic + API tests (no ML models needed)
+python -m scripts.demo        # the UI with drawn faces and a pretend Frigate
+node tests/ui_check.mjs       # the page in headless Chrome, against that demo
 ```
 
-The classifier and storage are pure and unit-tested; the API is tested with a
-fake Frigate client and a fake embedder, so the suite runs anywhere.
+The classifier, the grouping and storage are pure and unit-tested; the API is
+tested with a fake Frigate client and a fake embedder, so the suite runs anywhere.
+`node tests/ui_check.mjs docs/screenshots` also takes the pictures above.
 
 ## License
 

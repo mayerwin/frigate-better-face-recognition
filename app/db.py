@@ -100,6 +100,10 @@ class Store:
                 self._conn.execute("ALTER TABLE crops ADD COLUMN blur_score REAL")
             except sqlite3.OperationalError:
                 pass
+            try:  # the file Frigate made of a crop we trained: "<person>/<filename>", so Undo can remove it
+                self._conn.execute("ALTER TABLE crops ADD COLUMN trained_as TEXT")
+            except sqlite3.OperationalError:
+                pass
             # if the sharpness metric changed, clear cached scores so the backfill
             # recomputes them with the new metric
             row = self._conn.execute("SELECT value FROM meta WHERE key='blur_metric'").fetchone()
@@ -311,6 +315,45 @@ class Store:
                 (status, person_id, reason, match_score, _now(), cid),
             )
             self._conn.commit()
+
+    def set_trained(self, cid: int, trained_as: Optional[str]):
+        with self._lock:
+            self._conn.execute("UPDATE crops SET trained_as=? WHERE id=?", (trained_as, cid))
+            self._conn.commit()
+
+    def undecided(self) -> list:
+        """Crops with a face that no human decided on: in review or auto-rejected."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id,status,reason,suggested_person_id,match_score,blur_score,embedding FROM crops "
+                "WHERE status IN ('review','auto_rejected') AND has_face=1 AND embedding IS NOT NULL"
+            ).fetchall()
+        out = [{**dict(r), "embedding": np.frombuffer(r["embedding"], dtype=np.float32)} for r in rows]
+        return [r for r in out if r["embedding"].size == EMB_DIM]
+
+    def set_sorting(self, changes: list):
+        """[(status, reason, suggested_person_id, match_score, id)]; skips rows a human decided meanwhile."""
+        if not changes:
+            return
+        with self._lock:
+            self._conn.executemany(
+                "UPDATE crops SET status=?, reason=?, suggested_person_id=?, match_score=? "
+                "WHERE id=? AND status IN ('review','auto_rejected')", changes)
+            self._conn.commit()
+
+    def review_with_embeddings(self) -> list:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id,frigate_id,event_ts,det_score,blur_score,status,reason,person_id,"
+                "suggested_person_id,match_score,created_at,embedding FROM crops "
+                "WHERE status='review' ORDER BY created_at DESC, id DESC").fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            e = np.frombuffer(r["embedding"], dtype=np.float32) if r["embedding"] else None
+            d["embedding"] = e if e is not None and e.size == EMB_DIM else None
+            out.append(d)
+        return out
 
     _ORDER = {
         "created_at DESC": "created_at DESC",
